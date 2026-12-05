@@ -61,8 +61,35 @@ import wili_board as wb
 HERE = pathlib.Path(__file__).resolve().parent
 RATE = wb.RATE  # 8 kHz, 16-bit mono both ways
 
-# Whisper tends to "hear" these in silence or noise.
-HALLUCINATIONS = {"", "you", "thank you", "thank you.", "thanks for watching!", "bye.", "."}
+# Whisper tends to "hear" these in silence or noise (it learned them from
+# the end of YouTube videos and subtitle credits). Compared without
+# punctuation or case: "Thank you for watching." got through twice.
+HALLUCINATIONS = {
+    "", "you", "thank you", "thanks", "thank you so much", "bye", "bye bye", "okay", "oh",
+    "thanks for watching", "thank you for watching", "thank you very much for watching",
+    "thanks for watching bye", "thank you for watching bye", "please subscribe",
+    "please like and subscribe", "like and subscribe", "subscribe", "see you next time",
+    "see you in the next video", "ill see you in the next video", "thank you for listening",
+    "subtitles by the amaraorg community", "transcription by castingwords",
+}
+
+
+def _bare(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", "", text.lower().replace("’", "'").replace("'", ""))).strip()
+
+
+def is_hallucination(text: str) -> bool:
+    """A stock phrase Whisper makes up on noise, or a decoding loop: one word
+    over and over ("TooGee, tooGee, tooGee, ..." eleven times, 2026-12-04)."""
+    bare = _bare(text)
+    if bare in HALLUCINATIONS:
+        return True
+    words = bare.split()
+    if len(words) >= 4:
+        top = max(words.count(w) for w in set(words))
+        if top >= 4 and top >= 0.6 * len(words):
+            return True
+    return False
 
 # Settings changed by voice (e.g. volume) survive restarts here. Not in git.
 STATE_FILE = HERE / ".toogee_state.json"
@@ -1584,9 +1611,29 @@ class Assistant:
             raise box["err"]
         return box["msg"]
 
-    def ask(self, text: str) -> str:
+    IGNORE = "[ignore]"
+
+    def ask(self, text: str, doubtful: bool = False) -> str | None:
+        """The model's reply to `text`; None if it judged a `doubtful` request
+        wasn't meant for it."""
         now = time.strftime("%A, %B %-d, %Y, %-I:%M %p %Z")
         system = f"{self.cfg.prompt}\nThe current local date and time is {now}."
+        if self.wake:
+            # 2026-12-04: video audio heard as "got totally re-done" and "I'm
+            # gonna just sacrifice right here" got crisis-line replies.
+            system += (
+                " The user's words reach you through speech recognition from a small microphone, "
+                "in a room where a TV or videos are often playing, so what you get is sometimes "
+                "misheard or is a scrap of someone else's speech. If a request is a fragment or "
+                "doesn't make sense, just say \"Sorry, I didn't catch that.\" and nothing more. "
+                "Never read distress, danger or strong emotion into odd or garbled words; respond "
+                "that way only to a clear, direct statement.")
+        if doubtful:
+            system += (
+                " This request may not have been meant for you: one of your two speech recognisers "
+                "didn't hear your name, so it may be the TV or people talking to each other. If it "
+                "doesn't read like something said to you (a question, a request or a command), "
+                f"or is garbled, reply with exactly {self.IGNORE} and nothing else.")
         tools = list(self.TIMER_TOOLS)
         system += (f" (In ISO form, now is {time.strftime('%Y-%m-%dT%H:%M')}.) You can set timers, "
                    "reminders and alarms with set_timer, set_reminder and set_alarm, see them with "
@@ -1643,6 +1690,9 @@ class Assistant:
             # Still asking for tools after the last round: make it answer.
             msg = self.owui.chat(msgs + [{"role": "user", "content": "Please answer now from what you found."}])
         reply = msg.get("content") or "Sorry, I couldn't find an answer to that."
+        # Garbled and maybe not even for it: quiet beats "didn't catch that".
+        if doubtful and (self.IGNORE in reply.lower() or _bare(reply) == "sorry i didnt catch that"):
+            return None
         self._nap_if_asked(text)
         # Only the question and the final answer go into the history; the
         # search results would crowd out the conversation.
@@ -1743,7 +1793,9 @@ class Assistant:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
         return name
 
-    def respond(self, heard: str) -> None:
+    def respond(self, heard: str, doubtful: bool = False) -> None:
+        """Answer `heard`. `doubtful`: the speech models disagreed on whether
+        the name was said, so it may be the TV; the model may then ignore it."""
         print(f"you:  {heard}")
         self._said_slow = False
         if (self.handle_sleep_command(heard) or self.handle_dismissal(heard)
@@ -1761,12 +1813,16 @@ class Assistant:
         self.face(wb.THINK)
         t = time.time()
         try:
-            answer = self.ask(heard)
+            answer = self.ask(heard, doubtful)
         except (requests.RequestException, RuntimeError) as exc:
             print(f"error: {exc}")
             self.chime(wb.CHIME_ERROR)
             self.speak("Sorry, I can't reach my brain right now.")
             self.face(wb.SAD)
+            return
+        if answer is None:
+            print(f"  (not for me, by the sound of it: staying quiet)   ({time.time() - t:.1f}s)")
+            self.face(wb.IDLE)
             return
         spoken = speakable(answer)
         print(f"{self.cfg.name.lower()}: {spoken}   ({time.time() - t:.1f}s)")
@@ -1785,6 +1841,10 @@ class Assistant:
         and pick_request() chooses."""
         b = self.board
         assert b
+        # The wake model heard the name but the request model didn't: about
+        # half the time that's the TV ("Topology got totally rebuilt" woke it,
+        # 2026-12-05), half a real request misheard. The model decides.
+        doubtful = False
         if heard is None:
             if samples is None:
                 self.face(wb.LISTEN)
@@ -1814,7 +1874,7 @@ class Assistant:
                 worker.join()
             if local.get("text") and not local.get("named"):
                 print(f"  (request model missed the name, heard {local['text']!r}; not using it)")
-                local = {}
+                local, doubtful = {}, True
             if local.get("text"):
                 heard, how = pick_request(heard, local["text"], fallback)
             elif fallback:
@@ -1835,14 +1895,18 @@ class Assistant:
                     heard = local.get("text") or heard
                 elif local.get("text"):
                     print(f"  (request model missed the name, heard {local['text']!r}; not using it)")
+                    doubtful = True
         if self.wake:
             heard = self.wake.strip(heard)
-        if heard.lower().strip() in HALLUCINATIONS:
+        if is_hallucination(heard):
             print(f"  (ignored transcript {heard!r})")
+            if doubtful:  # probably the TV, not someone talking to it
+                self.face(wb.IDLE)
+                return
             self.speak("Sorry, I didn't catch that.")
             self.face(wb.CONFUSED)
             return
-        self.respond(heard)
+        self.respond(heard, doubtful)
 
     def _local_request(self, whole: list[int], out: dict) -> None:
         try:
@@ -2016,6 +2080,10 @@ class Assistant:
                             # Whisper pads the burst's trailing quiet with ". . . ."
                             text = tidy_local(text)
                             rest = None if rest is None else tidy_local(rest)
+                            if rest is not None and is_hallucination(text):
+                                print(f"  (heard locally in {time.time() - t:.2f}s: {text!r}; "
+                                      "a Whisper loop, not a wake)")
+                                continue
                             if text:  # wordless noise bursts would just spam the log
                                 print(f"  (heard locally in {time.time() - t:.2f}s: {text!r}"
                                       f"{' -> WAKE' if rest is not None else ''})")
